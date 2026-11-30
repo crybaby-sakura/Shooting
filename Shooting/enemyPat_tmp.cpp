@@ -1,248 +1,313 @@
-﻿#include "DxLib.h"
-#include "gv.h"
-#include "imgSoundLoad.h"
-#include <math.h>
-
-// ============================================================
-//  弾幕：五線のアリア
+﻿// ============================================================
+// 弾幕：スペルカード「勾股転置」
 //
-//  画面中央を、右から左へ流れる五線にする。
-//  その上を一小節ぶんの音符が同じ速度で流れ、
-//  画面幅の 55% 地点で 0.15 秒ためてから符頭だけが自機を狙う。
-//  符幹は曲がらず、休符の 1 拍がレーンを移る隙間になる。
+// 三平方の定理の証明をモチーフにしたパターン。
+// 四つの合同な 3-4-5 直角三角形を既存の敵弾で描き、
+// 配置A（中央に斜辺の平方 c^2 の空白正方形）から
+// 配置B（左上に a^2、右下に b^2 の二つの空白正方形）
+// へ、四つの三角形を平行移動で転置する。
+// 1サイクル＝描画→転置→保持→解散 を繰り返す。
 //
-//  使う弾（一覧から譜面に必要なものだけ）:
-//    五線 … 小玉・白 (半径 2.5)。細く、点を並べると譜線に見える。
-//    符頭 … 中楕円弾・青 (半径 10.5 x 7.0)。符頭の形に近い。発音で赤。
-//    符幹 … 銃弾・青 (半径 5.0 x 2.0)。muki を縦にして細い幹にする。
-//  使わない理由:
-//    大玉は半径 20 で線間を埋める。
-//    短レーザーは長さ方向の半径 64 で、譜線にすると通れない。
-//    中玉は円なので符頭らしくない。鱗弾・菱形弾は譜面の形に合わない。
-//
-//  効果音: light = 五線が引かれるとき、charge = ため、medium = 発音。
-//  count / pEnemyShotSet->count / pEnemyShot->count の加算と、
-//  画面外の弾の消去はメインルーチン。ここではやらない。
-//  旋律は固定。GetRand は使わない。
-//
-//  60fps 想定。ゲーム画面は 480x480。
+// 使用素材:
+//   短辺 a: img_enemyShotBullet[0]     (赤銃弾)
+//   長辺 b: img_enemyShotBullet[4]     (青銃弾)
+//   斜辺 c: img_enemyShotSmallBall[6]  (白小玉)
+//   援護弾: img_enemyShotSmallBall[0,1,3], img_enemyShotDiamond[5]
 // ============================================================
 
-static const double kStaffSpeed = 2.0;
-static const double kTelegraphSpeed = 0.5;
-static const double kAimSpeed = kStaffSpeed * 4.0;
-static const double kStaffSpawnX = 494.0;
-static const double kNoteSpawnX = 486.0;
-static const double kTriggerX = 480.0 * 0.55;
-static const int kStaffInterval = 3;     // 中心間隔 = 2.0 * 3 = 6
-static const int kIntroFrames = 90;      // 五線だけ 1.5 秒
-static const int kBeatFrames = 42/7;       // 1 拍 0.7 秒
-static const int kTelegraphFrames = 9;   // ため 0.15 秒
-static const double kLineSpacing = 56.0;
-static const double kStaffCenterY = 240.0;
-
-// 添字 0 が第1線（低い音、画面下）。
-static const double kLineY[5] = {
-    kStaffCenterY + kLineSpacing * 2.0,
-    kStaffCenterY + kLineSpacing,
-    kStaffCenterY,
-    kStaffCenterY - kLineSpacing,
-    kStaffCenterY - kLineSpacing * 2.0,
-};
-
-// 上昇 4 拍、休符、下降 4 拍。
-// line < 0 は休符。stemDown: 0 = 上向き（符頭の右）、1 = 下向き（符頭の左）。
-// 第3線から上は楽譜どおり下向き。
-struct ScoreNote {
-    int line;
-    int stemDown;
-};
-
-static const ScoreNote kMelody[] = {
-    { 0, 0 },
-    { 1, 0 },
-    { 2, 1 },
-    { 3, 1 },
-    { -1, 0 },
-    { 4, 1 },
-    { 3, 1 },
-    { 2, 1 },
-    { 1, 0 },
-};
-static const int kMelodyLen = sizeof(kMelody) / sizeof(kMelody[0]);
-
-// 弾の param:
-//   param_i[0] 役割  0:五線  1:符頭  2:符幹
-//   param_i[1] 符頭の状態  0:流れる  1:ため  2:発音後
-//   param_i[3] ために入ったときの pEnemyShot->count
-//   param_i[4] 音符グループ ID（五線は 0）
-//   param_d[0], param_d[1]  移動量。符幹は muki を見た目の向きに使うので、
-//                            サンプルのように muki では動かさない。
-// ショットセットの param_i[0] は次に振る音符 ID。
-
-static void AddShot(sEnemyShotSet* pSet, double x, double y, double muki,
-    double vx, double vy, int kind, int role, int groupId)
+static void ShotPythagoras(sEnemyShotSet* pEnemyShotSet)
 {
-    sEnemyShot* pShot = new sEnemyShot;
-    pShot->x = x;
-    pShot->y = y;
-    pShot->muki = muki;
-    pShot->speed = fabs(vx) + fabs(vy);
-    pShot->kind = kind;
-    pShot->param_i[0] = role;
-    pShot->param_i[1] = 0;
-    pShot->param_i[3] = 0;
-    pShot->param_i[4] = groupId;
-    pShot->param_d[0] = vx;
-    pShot->param_d[1] = vy;
-    pShot->prev = pSet->pEnemyShotHead->prev;
-    pShot->next = pSet->pEnemyShotHead;
-    pSet->pEnemyShotHead->prev->next = pShot;
-    pSet->pEnemyShotHead->prev = pShot;
-}
+    // ---- サイクル定数 ----
+    const int T_DRAW = 60;   // 配置A：描画
+    const int T_TRANSPOSE = 90;   // 転置 A→B
+    const int T_HOLD = 60;   // 配置B：保持
+    const int T_DISSOLVE = 40+40;   // 解散
+    const int CYCLE_LEN = T_DRAW + T_TRANSPOSE + T_HOLD + T_DISSOLVE; // 250
 
-static void SpawnStaffLine(sEnemyShotSet* pSet)
-{
-    for (int i = 0; i < 5; i++) {
-        AddShot(pSet, kStaffSpawnX, kLineY[i], DX_PI,
-            -kStaffSpeed, 0.0, img_enemyShotSmallBall[6], 0, 0);
-    }
-}
+    int frame = pEnemyShotSet->count;
+    int fc = frame % CYCLE_LEN;
+    int cycle = frame / CYCLE_LEN;
 
-static void SpawnScoreNote(sEnemyShotSet* pSet, int line, int stemDown)
-{
-    int groupId = pSet->param_i[0] + 1;
-    pSet->param_i[0] = groupId;
+    // ---- 図形定数 ----
+    const double U = 40.0/280*460;   // 1単位＝40px
+    const double OX = 100.0-90;  // 図形原点
+    const double OY = 100.0-90;
+    const double SPACING = 6.0*2;    // 弾間隔（線に見える密度）
 
-    double x = kNoteSpawnX;
-    double y = kLineY[line];
-    AddShot(pSet, x, y, DX_PI, -kStaffSpeed, 0.0,
-        img_enemyShotMediumOval[4], 1, groupId);
+    // ============================================================
+    // サイクル開始：三角形弾の生成
+    // ============================================================
+    if (fc == 0) {
+        if (cycle == 0) {
+            if (CheckSoundMem(sound_enemyCharge)) StopSoundMem(sound_enemyCharge);
+            PlaySoundMem(sound_enemyCharge, DX_PLAYTYPE_BACK);
+        }
 
-    // 縦向きの銃弾。中心を符頭から 10 と 18 に置き、先端は線から 23 まで。
-    // 線間隔 56 なので、隣の譜線とのあいだに約 30 残る。
-    double side = stemDown ? -1.0 : 1.0;
-    double dir = stemDown ? 1.0 : -1.0;
-    double stemMuki = stemDown ? (DX_PI * 0.5) : (-DX_PI * 0.5);
-    double stemX = x + side * 8.5;
-    int stemKind = img_enemyShotBullet[4];
-    AddShot(pSet, stemX, y + dir * 10.0, stemMuki, -kStaffSpeed, 0.0, stemKind, 2, groupId);
-    AddShot(pSet, stemX, y + dir * 18.0, stemMuki, -kStaffSpeed, 0.0, stemKind, 2, groupId);
-}
+        // 三角形の頂点（A配置）と（B配置）
+        const double triAX[4][3] = {
+            {0,3,0}, {3,7,7}, {7,7,4}, {0,4,0}
+        };
+        const double triAY[4][3] = {
+            {0,0,4}, {0,0,3}, {3,7,7}, {4,7,7}
+        };
+        const double triBX[4][3] = {
+            {0,3,0}, {3,7,7}, {3,3,0}, {3,7,3}
+        };
+        const double triBY[4][3] = {
+            {3,3,7}, {0,0,3}, {3,7,7}, {0,3,3}
+        };
+        // 各辺の頂点ペア（頂点番号）: {短辺a, 長辺b, 斜辺c}
+        const int edges[4][3][2] = {
+            { {0,1}, {0,2}, {1,2} }, // T0: 右角 (0,0)
+            { {1,2}, {0,1}, {0,2} }, // T1: 右角 (7,0)
+            { {1,2}, {0,1}, {0,2} }, // T2: 右角 (7,7)
+            { {0,2}, {1,2}, {0,1} }, // T3: 右角 (0,7)
+        };
+        const int edgeKind[3] = {
+            img_enemyShotBullet[0],    // 短辺a
+            img_enemyShotBullet[4],    // 長辺b
+            img_enemyShotSmallBall[6], // 斜辺c
+        };
 
-static int IsGroupSlow(const int* ids, int n, int id)
-{
-    for (int i = 0; i < n; i++) {
-        if (ids[i] == id) return 1;
-    }
-    return 0;
-}
+        for (int t = 0; t < 4; t++) {
+            for (int e = 0; e < 3; e++) {
+                int i0 = edges[t][e][0];
+                int i1 = edges[t][e][1];
+                double ax1 = OX + triAX[t][i0] * U;
+                double ay1 = OY + triAY[t][i0] * U;
+                double ax2 = OX + triAX[t][i1] * U;
+                double ay2 = OY + triAY[t][i1] * U;
+                double bx1 = OX + triBX[t][i0] * U;
+                double by1 = OY + triBY[t][i0] * U;
+                double bx2 = OX + triBX[t][i1] * U;
+                double by2 = OY + triBY[t][i1] * U;
 
-static void ShotGosenAria(sEnemyShotSet* pEnemyShotSet)
-{
-    if (pEnemyShotSet->count == 0) {
-        if (CheckSoundMem(sound_enemyShot_light)) StopSoundMem(sound_enemyShot_light);
-        PlaySoundMem(sound_enemyShot_light, DX_PLAYTYPE_BACK);
-    }
+                double ddx = ax2 - ax1;
+                double ddy = ay2 - ay1;
+                double len = sqrt(ddx * ddx + ddy * ddy);
+                double muki = atan2(ddy, ddx); // ← 辺の向きに合わせる
 
-    if (pEnemyShotSet->count % kStaffInterval == 0) {
-        SpawnStaffLine(pEnemyShotSet);
-    }
+                int n = (int)(len / SPACING) + 1;
+                if (n < 2) n = 2;
 
-    if (pEnemyShotSet->count >= kIntroFrames) {
-        int t = pEnemyShotSet->count - kIntroFrames;
-        if (t % kBeatFrames == 0) {
-            int step = (t / kBeatFrames) % kMelodyLen;
-            if (kMelody[step].line >= 0) {
-                SpawnScoreNote(pEnemyShotSet, kMelody[step].line, kMelody[step].stemDown);
+                for (int i = 0; i < n; i++) {
+                    double s = (double)i / (double)(n - 1);
+                    sEnemyShot* p = new sEnemyShot;
+                    p->kind = edgeKind[e];
+                    p->speed = 0.0;
+                    p->muki = muki;   // 辺の向き
+                    p->x = ax1 + (ax2 - ax1) * s;
+                    p->y = ay1 + (ay2 - ay1) * s;
+                    p->param_i[0] = 0;      // 三角形弾マーカー
+                    p->param_i[1] = t;      // 三角形番号
+                    p->param_i[2] = e;      // 辺番号
+                    p->param_i[3] = cycle;  // サイクルID
+                    p->param_d[0] = p->x;   // A位置X
+                    p->param_d[1] = p->y;   // A位置Y
+                    p->param_d[2] = bx1 + (bx2 - bx1) * s; // B位置X
+                    p->param_d[3] = by1 + (by2 - by1) * s; // B位置Y
+                    p->prev = pEnemyShotSet->pEnemyShotHead->prev;
+                    p->next = pEnemyShotSet->pEnemyShotHead;
+                    pEnemyShotSet->pEnemyShotHead->prev->next = p;
+                    pEnemyShotSet->pEnemyShotHead->prev = p;
+                }
             }
         }
     }
 
-    int slowGroup[8];
-    int slowNum = 0;
-    sEnemyShot* pShot = pEnemyShotSet->pEnemyShotHead->next;
-    while (pShot != pEnemyShotSet->pEnemyShotHead) {
-        if (pShot->param_i[0] == 1) {
-            if (pShot->param_i[1] == 0 && pShot->x <= kTriggerX) {
-                pShot->param_i[1] = 1;
-                pShot->param_i[3] = pShot->count;
-                if (CheckSoundMem(sound_enemyCharge)) StopSoundMem(sound_enemyCharge);
-                PlaySoundMem(sound_enemyCharge, DX_PLAYTYPE_BACK);
-            }
-            if (pShot->param_i[1] == 1
-                && pShot->count - pShot->param_i[3] >= kTelegraphFrames) {
-                double ang = atan2(player.y - pShot->y, player.x - pShot->x);
-                pShot->param_i[1] = 2;
-                pShot->muki = ang;
-                pShot->speed = kAimSpeed;
-                pShot->param_d[0] = kAimSpeed * cos(ang);
-                pShot->param_d[1] = kAimSpeed * sin(ang);
-                pShot->kind = img_enemyShotMediumOval[0];
-                if (CheckSoundMem(sound_enemyShot_medium)) StopSoundMem(sound_enemyShot_medium);
-                PlaySoundMem(sound_enemyShot_medium, DX_PLAYTYPE_BACK);
-            }
-            if (pShot->param_i[1] == 1 && slowNum < 8) {
-                slowGroup[slowNum] = pShot->param_i[4];
-                slowNum++;
-            }
-        }
-        pShot = pShot->next;
+    // ============================================================
+    // フェーズ境界イベント
+    // ============================================================
+    if (fc == T_DRAW) {
+        // 転置開始
+        if (CheckSoundMem(sound_enemyShot_medium)) StopSoundMem(sound_enemyShot_medium);
+        PlaySoundMem(sound_enemyShot_medium, DX_PLAYTYPE_BACK);
     }
 
-    pShot = pEnemyShotSet->pEnemyShotHead->next;
-    while (pShot != pEnemyShotSet->pEnemyShotHead) {
-        int role = pShot->param_i[0];
-        if (role == 1 && pShot->param_i[1] == 1) {
-            pShot->param_d[0] = -kTelegraphSpeed;
-            pShot->param_d[1] = 0.0;
-            pShot->speed = kTelegraphSpeed;
+    if (fc == T_DRAW + T_TRANSPOSE + T_HOLD) {
+        // 解散開始：三角形弾に外向きの速度と向きを与える
+        if (CheckSoundMem(sound_enemyShot_heavy)) StopSoundMem(sound_enemyShot_heavy);
+        PlaySoundMem(sound_enemyShot_heavy, DX_PLAYTYPE_BACK);
+
+        sEnemyShot* p = pEnemyShotSet->pEnemyShotHead->next;
+        while (p != pEnemyShotSet->pEnemyShotHead) {
+            if (p->param_i[0] == 0 && p->param_i[3] == cycle) {
+                //double dx = p->x - 240.0;
+                //double dy = p->y - 240.0;
+                //if (dx * dx + dy * dy < 100.0) {
+                //    p->muki = GetRand(359) / 180.0 * DX_PI;
+                //}
+                //else {
+                //    p->muki = atan2(dy, dx);
+                //}
+                p->muki = DX_PI / 2 + (GetRand(360) - 180) / 3600.0 * DX_PI;
+                p->speed = 3.0 + GetRand(150) / 100.0-1; // 3.0 ～ 4.5
+                p->param_i[0] = 2; // 以降は自由飛翔
+            }
+            p = p->next;
         }
-        else if (role == 2) {
-            if (IsGroupSlow(slowGroup, slowNum, pShot->param_i[4])) {
-                pShot->param_d[0] = -kTelegraphSpeed;
-                pShot->speed = kTelegraphSpeed;
+    }
+
+    // ============================================================
+    // 位置更新
+    // ============================================================
+    {
+        sEnemyShot* pShot = pEnemyShotSet->pEnemyShotHead->next;
+        while (pShot != pEnemyShotSet->pEnemyShotHead) {
+            if (pShot->param_i[0] == 0 && pShot->param_i[3] == cycle) {
+                // 現在サイクルの制御対象
+                double ax = pShot->param_d[0];
+                double ay = pShot->param_d[1];
+                double bx = pShot->param_d[2];
+                double by = pShot->param_d[3];
+
+                if (fc < T_DRAW) {
+                    pShot->x = ax;
+                    pShot->y = ay;
+                }
+                else if (fc < T_DRAW + T_TRANSPOSE) {
+                    double t = (double)(fc - T_DRAW) / (double)T_TRANSPOSE;
+                    double s = t * t * (3.0 - 2.0 * t);
+                    pShot->x = ax + (bx - ax) * s;
+                    pShot->y = ay + (by - ay) * s;
+                }
+                else if (fc < T_DRAW + T_TRANSPOSE + T_HOLD) {
+                    pShot->x = bx;
+                    pShot->y = by;
+                }
+                else {
+                    pShot->x += pShot->speed * cos(pShot->muki);
+                    pShot->y += pShot->speed * sin(pShot->muki);
+                }
             }
             else {
-                pShot->param_d[0] = -kStaffSpeed;
-                pShot->speed = kStaffSpeed;
+                // 援護弾、または前サイクルの飛翔中弾
+                pShot->x += pShot->speed * cos(pShot->muki);
+                pShot->y += pShot->speed * sin(pShot->muki);
             }
-            pShot->param_d[1] = 0.0;
+            pShot = pShot->next;
         }
-        pShot->x += pShot->param_d[0];
-        pShot->y += pShot->param_d[1];
-        pShot = pShot->next;
+    }
+
+    // ============================================================
+    // 援護弾・リング弾
+    // ============================================================
+    // 描画中：3-way 弱い自機狙い
+    if (fc > 0 && fc < T_DRAW && fc % 25 == 0) {
+        int base = (int)(atan2(player.y - enemy.y, player.x - enemy.x) / DX_PI * 180.0);
+        for (int k = -1; k <= 1; k++) {
+            sEnemyShot* p = new sEnemyShot;
+            p->x = enemy.x;
+            p->y = enemy.y + 10.0;
+            p->muki = (base + k * 20) / 180.0 * DX_PI;
+            p->speed = 1.8;
+            p->kind = img_enemyShotSmallBall[1];
+            p->param_i[0] = 1;
+            p->prev = pEnemyShotSet->pEnemyShotHead->prev;
+            p->next = pEnemyShotSet->pEnemyShotHead;
+            pEnemyShotSet->pEnemyShotHead->prev->next = p;
+            pEnemyShotSet->pEnemyShotHead->prev = p;
+        }
+    }
+    // 転置中：3-way 自機狙い
+    if (fc >= T_DRAW && fc < T_DRAW + T_TRANSPOSE
+        && (fc - T_DRAW) % 15 == 0) {
+        int base = (int)(atan2(player.y - enemy.y, player.x - enemy.x) / DX_PI * 180.0);
+        for (int k = -1; k <= 1; k++) {
+            sEnemyShot* p = new sEnemyShot;
+            p->x = enemy.x;
+            p->y = enemy.y + 10.0;
+            p->muki = (base + k * 12) / 180.0 * DX_PI;
+            p->speed = 2.0;
+            p->kind = img_enemyShotSmallBall[0];
+            p->param_i[0] = 1;
+            p->prev = pEnemyShotSet->pEnemyShotHead->prev;
+            p->next = pEnemyShotSet->pEnemyShotHead;
+            pEnemyShotSet->pEnemyShotHead->prev->next = p;
+            pEnemyShotSet->pEnemyShotHead->prev = p;
+        }
+    }
+    // 転置完了：菱形リング
+    if (fc == T_DRAW + T_TRANSPOSE) {
+        int n = 16;
+        for (int i = 0; i < n; i++) {
+            sEnemyShot* p = new sEnemyShot;
+            p->x = 240.0;
+            p->y = 240.0;
+            p->muki = i * 2.0 * DX_PI / n;
+            p->speed = 1.6;
+            p->kind = img_enemyShotDiamond[5];
+            p->param_i[0] = 1;
+            p->prev = pEnemyShotSet->pEnemyShotHead->prev;
+            p->next = pEnemyShotSet->pEnemyShotHead;
+            pEnemyShotSet->pEnemyShotHead->prev->next = p;
+            pEnemyShotSet->pEnemyShotHead->prev = p;
+        }
+    }
+    // 保持中：リング
+    if (fc > T_DRAW + T_TRANSPOSE && fc < T_DRAW + T_TRANSPOSE + T_HOLD
+        && (fc - T_DRAW - T_TRANSPOSE) % 40 == 0) {
+        int n = 12;
+        double offset = GetRand(359) / 180.0 * DX_PI;
+        for (int i = 0; i < n; i++) {
+            sEnemyShot* p = new sEnemyShot;
+            p->x = 240.0;
+            p->y = 240.0;
+            p->muki = offset + i * 2.0 * DX_PI / n;
+            p->speed = 1.4;
+            p->kind = img_enemyShotSmallBall[3];
+            p->param_i[0] = 1;
+            p->prev = pEnemyShotSet->pEnemyShotHead->prev;
+            p->next = pEnemyShotSet->pEnemyShotHead;
+            pEnemyShotSet->pEnemyShotHead->prev->next = p;
+            pEnemyShotSet->pEnemyShotHead->prev = p;
+        }
     }
 }
 
-// 敵本体。名前は指定どおり EnemyPat_Tmp。
+// ============================================================
+// 敵本体のパターン
+// ============================================================
 void EnemyPat_Tmp()
 {
-    static int muki;
+    static int  muki;
+    static bool setCreated;
+
     if (count == 1) {
-        // ゲーム画面は 480x480。五線の最上段は y=128 なので、その上に置く。
         enemy.x = 240.0;
         enemy.y = 40.0;
-        enemy.maxHp = enemy.hp = 200; // 200から変更しないこと
+        enemy.maxHp = enemy.hp = 200;
         muki = 1;
+        setCreated = false;
+    }
+    else {
+        // ゆっくり左右に揺れる
+        enemy.x += 0.3 * (double)muki;
+        if (enemy.x > 270.0) muki = -1;
+        if (enemy.x < 210.0) muki = 1;
+    }
+
+    // パターン開始時に一度だけセットを生成。
+    // セット内でサイクルを繰り返すため、alive を十分大きくする。
+    if (!setCreated) {
+        setCreated = true;
 
         sEnemyShotSet* pEnemyShotSet = new sEnemyShotSet;
         pEnemyShotSet->count = 0;
-        pEnemyShotSet->patternFunc = ShotGosenAria;
+        pEnemyShotSet->patternFunc = ShotPythagoras;
         pEnemyShotSet->x = enemy.x;
-        pEnemyShotSet->y = enemy.y + 10.0;
+        pEnemyShotSet->y = enemy.y;
         pEnemyShotSet->muki = 0.0;
         pEnemyShotSet->kind = 0;
+        pEnemyShotSet->alive = 7200; // 約120秒ぶん反復
+
         pEnemyShotSet->pEnemyShotHead = new sEnemyShot;
         pEnemyShotSet->pEnemyShotHead->prev = pEnemyShotSet->pEnemyShotHead;
         pEnemyShotSet->pEnemyShotHead->next = pEnemyShotSet->pEnemyShotHead;
+
         pEnemyShotSet->prev = enemyShotSetHead.prev;
         pEnemyShotSet->next = &enemyShotSetHead;
         enemyShotSetHead.prev->next = pEnemyShotSet;
         enemyShotSetHead.prev = pEnemyShotSet;
-    }
-    else {
-        enemy.x += 0.6 * (double)muki;
-        if (count % 180 == 90) muki *= -1;
     }
 }
